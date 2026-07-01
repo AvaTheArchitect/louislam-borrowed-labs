@@ -580,6 +580,439 @@ export default defineComponent({
                     this.playbackRange = this.api.playbackRange;
                 });
 
+                // [SRV-TICK-PROBE] Refined swing-regression probe — remove after investigation.
+                // Answers: does engine time move forward while beat identity / native cursor move backward?
+                const SRV_TICK_PROBE = true;
+
+                // Boot marker — console.error bypasses normal log-level filtering
+                console.error('[SRV-PROBE-BOOT]', {
+                    loaded: true,
+                    hasApi: !!this.api,
+                    hasPlayerPositionChanged: !!this.api?.playerPositionChanged,
+                    apiKeys: this.api ? Object.keys(this.api).slice(0, 40) : [],
+                });
+
+                // Global probe buffer — reset on every hard reload so each run starts clean
+                window.__srvAlphaTabProbe = {
+                    loadedAt: Date.now(),
+                    attached: false,
+                    attachError: null,
+                    activeBeatsAttached: false,
+                    activeBeatsAttachError: null,
+                    eventCount: 0,
+                    sampleCount: 0,
+                    regressionCount: 0,
+                    nullBeatCount: 0,
+                    activeBeatsEventCount: 0,
+                    samples: [],
+                    regressions: [],
+                    nullBeatSamples: [],
+                    activeBeatSamples: [],
+                    lastEvent: null,
+                    lastActiveBeatEvent: null,
+                    lastActiveBeat: null,
+                };
+
+                // Dump helper — call window.__dumpSrvAlphaTabProbe() in the console at any time
+                window.__dumpSrvAlphaTabProbe = function () {
+                    console.error('[SRV-PROBE-DUMP]', window.__srvAlphaTabProbe);
+                    return window.__srvAlphaTabProbe;
+                };
+
+                let _srvPrevTime = null;
+                let _srvPrevBeatAbs = null;
+                let _srvPrevTickCacheStart = null;
+                let _srvPrevNativeBeatX = null;
+                let _srvPrevActiveBeatAbsStart = null;
+                let _srvPrevCurrentTick = null;
+
+                // Transform X parser — first function in the chain wins; percent values ignored as pixel X.
+                // Input: full CSS transform string. Output: { x: number|null, source: string|null }
+                const _parseTransformX = (transform) => {
+                    if (!transform) return { x: null, source: null };
+
+                    // Check the FIRST function in the chain (priority path — no trailing translateX(-50%) bleed)
+                    const first = transform.match(/^\s*(matrix3d|matrix|translateX|translate)\(([^)]+)\)/);
+                    if (first) {
+                        const fn = first[1], raw = first[2];
+                        if (fn === 'matrix') {
+                            const parts = raw.split(',');
+                            if (parts.length >= 5) { const v = parseFloat(parts[4]); if (!isNaN(v)) return { x: v, source: 'matrix-tx' }; }
+                        } else if (fn === 'matrix3d') {
+                            const parts = raw.split(',');
+                            if (parts.length >= 13) { const v = parseFloat(parts[12]); if (!isNaN(v)) return { x: v, source: 'matrix3d-tx' }; }
+                        } else if (fn === 'translate') {
+                            const xPart = raw.split(',')[0].trim();
+                            if (!xPart.endsWith('%')) { const v = parseFloat(xPart); if (!isNaN(v)) return { x: v, source: 'translate-x' }; }
+                        } else if (fn === 'translateX') {
+                            const xPart = raw.trim();
+                            if (!xPart.endsWith('%')) { const v = parseFloat(xPart); if (!isNaN(v)) return { x: v, source: 'translateX' }; }
+                        }
+                    }
+
+                    // Fallback: scan all functions left-to-right, skip percent translateX (e.g. translateX(-50%))
+                    const fnPat = /(matrix3d|matrix|translateX|translate)\(([^)]+)\)/g;
+                    let m;
+                    while ((m = fnPat.exec(transform)) !== null) {
+                        const fn = m[1], raw = m[2];
+                        if (fn === 'matrix') {
+                            const parts = raw.split(',');
+                            if (parts.length >= 5) { const v = parseFloat(parts[4]); if (!isNaN(v)) return { x: v, source: 'matrix-tx-scan' }; }
+                        } else if (fn === 'matrix3d') {
+                            const parts = raw.split(',');
+                            if (parts.length >= 13) { const v = parseFloat(parts[12]); if (!isNaN(v)) return { x: v, source: 'matrix3d-tx-scan' }; }
+                        } else if (fn === 'translate') {
+                            const xPart = raw.split(',')[0].trim();
+                            if (!xPart.endsWith('%')) { const v = parseFloat(xPart); if (!isNaN(v)) return { x: v, source: 'translate-x-scan' }; }
+                        } else if (fn === 'translateX') {
+                            const xPart = raw.trim();
+                            if (!xPart.endsWith('%')) { const v = parseFloat(xPart); if (!isNaN(v)) return { x: v, source: 'translateX-scan' }; }
+                        }
+                    }
+
+                    return { x: null, source: null };
+                };
+
+                try {
+                    this.api.playerPositionChanged.on((args) => {
+                        if (!SRV_TICK_PROBE) return;
+
+                        // --- Args introspection ---
+                        const argKeys = args ? Object.keys(args) : [];
+                        const argPreview = {};
+                        for (const key of argKeys.slice(0, 40)) {
+                            const value = args[key];
+                            argPreview[key] =
+                                value == null
+                                    ? value
+                                    : typeof value === 'object'
+                                        ? {
+                                            type: value.constructor?.name ?? typeof value,
+                                            keys: Object.keys(value).slice(0, 30),
+                                            absolutePlaybackStart: value.absolutePlaybackStart,
+                                            playbackStart: value.playbackStart,
+                                            playbackDuration: value.playbackDuration,
+                                            duration: value.duration,
+                                            index: value.index,
+                                        }
+                                        : value;
+                        }
+
+                        // --- Read-only API position snapshot ---
+                        const apiTickPosition = this.api?.tickPosition;
+                        const apiTimePosition = this.api?.timePosition;
+                        const apiPlaybackRange = this.api?.playbackRange;
+
+                        const currentTime = args.currentTime;
+                        const isSeek = args.isSeek;
+
+                        // --- currentTick identity ---
+                        const currentTick =
+                            typeof args?.currentTick === 'number'
+                                ? args.currentTick
+                                : typeof this.api?.tickPosition === 'number'
+                                    ? this.api.tickPosition
+                                    : null;
+
+                        const prevCurrentTick = _srvPrevCurrentTick;
+
+                        const currentTickDelta =
+                            typeof currentTick === 'number' && typeof prevCurrentTick === 'number'
+                                ? currentTick - prevCurrentTick
+                                : null;
+
+                        // --- Beat with fallback source detection ---
+                        let beat = null;
+                        let beatSource = null;
+                        if (args.currentBeat != null) { beat = args.currentBeat; beatSource = 'currentBeat'; }
+                        else if (args.beat != null) { beat = args.beat; beatSource = 'beat'; }
+                        else if (args.currentBeatInfo != null) { beat = args.currentBeatInfo; beatSource = 'currentBeatInfo'; }
+                        else if (args.beatInfo != null) { beat = args.beatInfo; beatSource = 'beatInfo'; }
+                        else if (args.activeBeat != null) { beat = args.activeBeat; beatSource = 'activeBeat'; }
+
+                        const beatAbsStart = beat?.absolutePlaybackStart ?? null;
+                        const beatPlaybackStart = beat?.playbackStart ?? null;
+                        const beatPlaybackDuration = beat?.playbackDuration ?? null;
+                        const beatDuration = beat?.duration ?? null;
+                        const beatIndex = beat?.index ?? null;
+                        const barIdx = beat?.voice?.bar?.index ?? null;
+                        const masterBarIdx = beat?.voice?.bar?.masterBar?.index ?? null;
+                        const notesCount = beat?.notes?.length ?? null;
+
+                        let tickCacheStart = null;
+                        try {
+                            tickCacheStart = (this.api.tickCache && beat)
+                                ? this.api.tickCache.getBeatStart(beat)
+                                : null;
+                        } catch (_) {}
+
+                        // --- Native cursor DOM state ---
+                        const nativeBeatCursor = document.querySelector('.at-cursor-beat');
+                        const nativeBarCursor = document.querySelector('.at-cursor-bar');
+                        const nativeBeatTransform = nativeBeatCursor?.style?.transform ?? null;
+                        const nativeBeatDisplay = nativeBeatCursor?.style?.display ?? null;
+                        const nativeBeatOpacity = nativeBeatCursor?.style?.opacity ?? null;
+                        const nativeBarTransform = nativeBarCursor?.style?.transform ?? null;
+
+                        // --- Transform X parse: leading function wins, percent values skipped ---
+                        const { x: nativeBeatXParsed, source: nativeBeatXParseSource } = _parseTransformX(nativeBeatTransform);
+                        const nativeBeatX = nativeBeatXParsed;
+
+                        // --- Active beat correlation snapshot (latest from activeBeatsChanged) ---
+                        const lastActiveBeat = window.__srvAlphaTabProbe?.lastActiveBeat ?? null;
+                        const activeBeatAbsStart = lastActiveBeat?.primaryBeatAbsStart ?? null;
+                        const activeBeatPlaybackStart = lastActiveBeat?.primaryBeatPlaybackStart ?? null;
+                        const activeBeatPlaybackDuration = lastActiveBeat?.primaryBeatPlaybackDuration ?? null;
+                        const activeBeatDuration = lastActiveBeat?.primaryBeatDuration ?? null;
+                        const activeBeatIndex = lastActiveBeat?.primaryBeatIndex ?? null;
+                        const activeBeatBarIdx = lastActiveBeat?.primaryBeatBarIdx ?? null;
+                        const activeBeatMasterBarIdx = lastActiveBeat?.primaryBeatMasterBarIdx ?? null;
+
+                        // --- Deltas ---
+                        const timeDelta = _srvPrevTime !== null ? currentTime - _srvPrevTime : null;
+                        const beatAbsDelta = (_srvPrevBeatAbs !== null && beatAbsStart !== null) ? beatAbsStart - _srvPrevBeatAbs : null;
+                        const tickCacheDelta = (_srvPrevTickCacheStart !== null && tickCacheStart !== null) ? tickCacheStart - _srvPrevTickCacheStart : null;
+                        const nativeBeatXDelta = (_srvPrevNativeBeatX !== null && nativeBeatX !== null) ? nativeBeatX - _srvPrevNativeBeatX : null;
+                        const activeBeatAbsDelta = (activeBeatAbsStart != null && _srvPrevActiveBeatAbsStart != null)
+                            ? activeBeatAbsStart - _srvPrevActiveBeatAbsStart
+                            : null;
+
+                        // --- Regression flags ---
+                        const beatMovedBackwardWhileTimeForward =
+                            timeDelta !== null && timeDelta > 0 && beatAbsDelta !== null && beatAbsDelta < 0;
+                        const tickCacheMovedBackwardWhileTimeForward =
+                            timeDelta !== null && timeDelta > 0 && tickCacheDelta !== null && tickCacheDelta < 0;
+                        const nativeCursorSharpMove =
+                            nativeBeatXDelta !== null && Math.abs(nativeBeatXDelta) > 40;
+                        const activeBeatMovedBackwardWhileTimeForward =
+                            timeDelta !== null && timeDelta > 0 && activeBeatAbsDelta !== null && activeBeatAbsDelta < 0;
+                        const srvM1Region =
+                            beatAbsStart === 0 ||
+                            beatAbsStart === 480 ||
+                            beatAbsStart === 600 ||
+                            beatAbsStart === 1440 ||
+                            beatAbsStart === 1920;
+                        const currentTickMovedBackwardWhileTimeForward =
+                            typeof timeDelta === 'number' &&
+                            timeDelta > 0 &&
+                            typeof currentTickDelta === 'number' &&
+                            currentTickDelta < 0 &&
+                            !isSeek;
+                        const nativeCursorSharpMoveWhileTimeForward =
+                            nativeCursorSharpMove &&
+                            typeof timeDelta === 'number' &&
+                            timeDelta > 0 &&
+                            !isSeek &&
+                            currentTime > 0;
+                        const srvM1RegionDuringPlayback =
+                            srvM1Region &&
+                            typeof currentTime === 'number' &&
+                            currentTime > 0;
+
+                        const payload = {
+                            currentTime,
+                            prevTime: _srvPrevTime,
+                            timeDelta,
+                            isSeek,
+                            beatSource,
+                            beatAbsStart,
+                            prevBeatAbs: _srvPrevBeatAbs,
+                            beatAbsDelta,
+                            beatPlaybackStart,
+                            beatPlaybackDuration,
+                            beatDuration,
+                            tickCacheStart,
+                            prevTickCacheStart: _srvPrevTickCacheStart,
+                            tickCacheDelta,
+                            beatIndex,
+                            barIdx,
+                            masterBarIdx,
+                            notesCount,
+                            nativeBeatTransform,
+                            nativeBeatDisplay,
+                            nativeBeatOpacity,
+                            nativeBarTransform,
+                            nativeBeatX,
+                            nativeBeatXParsed,
+                            nativeBeatXParseSource,
+                            prevNativeBeatX: _srvPrevNativeBeatX,
+                            nativeBeatXDelta,
+                            beatMovedBackwardWhileTimeForward,
+                            tickCacheMovedBackwardWhileTimeForward,
+                            nativeCursorSharpMove,
+                            srvM1Region,
+                            currentTick,
+                            prevCurrentTick,
+                            currentTickDelta,
+                            currentTickMovedBackwardWhileTimeForward,
+                            nativeCursorSharpMoveWhileTimeForward,
+                            srvM1RegionDuringPlayback,
+                            lastActiveBeat,
+                            activeBeatAbsStart,
+                            activeBeatPlaybackStart,
+                            activeBeatPlaybackDuration,
+                            activeBeatDuration,
+                            activeBeatIndex,
+                            activeBeatBarIdx,
+                            activeBeatMasterBarIdx,
+                            prevActiveBeatAbsStart: _srvPrevActiveBeatAbsStart,
+                            activeBeatAbsDelta,
+                            activeBeatMovedBackwardWhileTimeForward,
+                            argKeys,
+                            argPreview,
+                            apiTickPosition,
+                            apiTimePosition,
+                            apiPlaybackRange,
+                            ts: performance.now(),
+                        };
+
+                        window.__srvAlphaTabProbe.eventCount += 1;
+                        window.__srvAlphaTabProbe.lastEvent = payload;
+
+                        // --- Null-beat diagnostics (first 50 buffered, first 20 logged) ---
+                        if (beat === null) {
+                            window.__srvAlphaTabProbe.nullBeatCount += 1;
+                            const nullDiag = { argKeys, argPreview, apiTickPosition, apiTimePosition, nativeBeatTransform, nativeBeatX, nativeBeatXParsed, nativeBeatXParseSource, ts: payload.ts };
+                            if (window.__srvAlphaTabProbe.nullBeatSamples.length < 50) {
+                                window.__srvAlphaTabProbe.nullBeatSamples.push(nullDiag);
+                            }
+                            if (window.__srvAlphaTabProbe.nullBeatCount <= 20) {
+                                console.error('[SRV-PROBE-BEAT-NULL]', nullDiag);
+                            }
+                        }
+
+                        // --- Sample buffer (all events, rolling cap 100, console first 30) ---
+                        window.__srvAlphaTabProbe.samples.push(payload);
+                        window.__srvAlphaTabProbe.sampleCount += 1;
+                        if (window.__srvAlphaTabProbe.samples.length > 100) window.__srvAlphaTabProbe.samples.shift();
+                        if (window.__srvAlphaTabProbe.sampleCount <= 30) {
+                            console.error('[native-alphaTab-swing-sample]', payload);
+                        }
+
+                        // --- Regression buffer (rolling cap 200, always logged) ---
+                        if (beatMovedBackwardWhileTimeForward || tickCacheMovedBackwardWhileTimeForward || nativeCursorSharpMoveWhileTimeForward || srvM1RegionDuringPlayback || activeBeatMovedBackwardWhileTimeForward || currentTickMovedBackwardWhileTimeForward) {
+                            window.__srvAlphaTabProbe.regressions.push(payload);
+                            window.__srvAlphaTabProbe.regressionCount += 1;
+                            if (window.__srvAlphaTabProbe.regressions.length > 200) window.__srvAlphaTabProbe.regressions.shift();
+                            console.error('[native-alphaTab-swing-regression]', payload);
+                        }
+
+                        _srvPrevTime = currentTime;
+                        _srvPrevBeatAbs = beatAbsStart;
+                        _srvPrevTickCacheStart = tickCacheStart;
+                        _srvPrevNativeBeatX = nativeBeatX;
+                        if (activeBeatAbsStart != null) _srvPrevActiveBeatAbsStart = activeBeatAbsStart;
+                        if (typeof currentTick === 'number') {
+                            _srvPrevCurrentTick = currentTick;
+                        }
+                    });
+
+                    window.__srvAlphaTabProbe.attached = true;
+                    console.error('[SRV-PROBE-ATTACHED]', {
+                        attached: true,
+                        hasPlayerPositionChanged: !!this.api?.playerPositionChanged,
+                    });
+                } catch (error) {
+                    window.__srvAlphaTabProbe.attachError = String(error);
+                    console.error('[SRV-PROBE-ATTACH-ERROR]', error);
+                }
+
+                // activeBeatsChanged listener — provides usable beat identity for cross-correlation
+                if (this.api?.activeBeatsChanged?.on) {
+                    try {
+                        this.api.activeBeatsChanged.on((args) => {
+                            if (!SRV_TICK_PROBE) return;
+
+                            // Normalize: array of beats, args.activeBeats, args.beats, or single beat
+                            let rawActiveBeats;
+                            let primaryBeatSource;
+                            if (Array.isArray(args)) {
+                                rawActiveBeats = args;
+                                primaryBeatSource = 'array';
+                            } else if (Array.isArray(args?.activeBeats)) {
+                                rawActiveBeats = args.activeBeats;
+                                primaryBeatSource = 'args.activeBeats';
+                            } else if (Array.isArray(args?.beats)) {
+                                rawActiveBeats = args.beats;
+                                primaryBeatSource = 'args.beats';
+                            } else if (args) {
+                                rawActiveBeats = [args];
+                                primaryBeatSource = 'single';
+                            } else {
+                                rawActiveBeats = [];
+                                primaryBeatSource = null;
+                            }
+
+                            const primaryBeat = rawActiveBeats[0] ?? null;
+
+                            // Read-only DOM/API state snapshot at this moment
+                            const abNativeBeatCursor = document.querySelector('.at-cursor-beat');
+                            const abNativeBeatTransform = abNativeBeatCursor?.style?.transform ?? null;
+                            const { x: abNativeBeatXParsed, source: abNativeBeatXParseSource } = _parseTransformX(abNativeBeatTransform);
+
+                            const abPayload = {
+                                eventIndex: window.__srvAlphaTabProbe.activeBeatsEventCount,
+                                activeBeatCount: rawActiveBeats.length,
+                                primaryBeatSource,
+                                primaryBeatAbsStart: primaryBeat?.absolutePlaybackStart ?? null,
+                                primaryBeatPlaybackStart: primaryBeat?.playbackStart ?? null,
+                                primaryBeatPlaybackDuration: primaryBeat?.playbackDuration ?? null,
+                                primaryBeatDuration: primaryBeat?.duration ?? null,
+                                primaryBeatIndex: primaryBeat?.index ?? primaryBeat?.beatIndex ?? null,
+                                primaryBeatBarIdx: primaryBeat?.voice?.bar?.index ?? null,
+                                primaryBeatBarStaffIdx: primaryBeat?.voice?.bar?.staff?.index ?? null,
+                                primaryBeatMasterBarIdx: primaryBeat?.voice?.bar?.masterBar?.index ?? null,
+                                primaryBeatMasterBarDisplayIdx: primaryBeat?.voice?.bar?.masterBar?.displayIndex ?? null,
+                                primaryBeatMasterBarAlternateEndings: primaryBeat?.voice?.bar?.masterBar?.alternateEndings ?? null,
+                                primaryBeatMasterBarIsRepeatStart: primaryBeat?.voice?.bar?.masterBar?.isRepeatStart ?? null,
+                                primaryBeatMasterBarIsRepeatEnd: primaryBeat?.voice?.bar?.masterBar?.isRepeatEnd ?? null,
+                                primaryBeatNotesCount: primaryBeat?.notes?.length ?? null,
+                                apiTickPosition: this.api?.tickPosition,
+                                apiTimePosition: this.api?.timePosition,
+                                nativeBeatTransform: abNativeBeatTransform,
+                                nativeBeatX: abNativeBeatXParsed,
+                                nativeBeatXParsed: abNativeBeatXParsed,
+                                nativeBeatXParseSource: abNativeBeatXParseSource,
+                                ts: performance.now(),
+                            };
+
+                            window.__srvAlphaTabProbe.activeBeatsEventCount += 1;
+                            window.__srvAlphaTabProbe.lastActiveBeatEvent = abPayload;
+                            window.__srvAlphaTabProbe.lastActiveBeat = abPayload;
+                            window.__srvAlphaTabProbe.activeBeatSamples.push(abPayload);
+                            if (window.__srvAlphaTabProbe.activeBeatSamples.length > 100) {
+                                window.__srvAlphaTabProbe.activeBeatSamples.shift();
+                            }
+
+                            if (window.__srvAlphaTabProbe.activeBeatsEventCount <= 30) {
+                                console.error('[native-alphaTab-active-beat-sample]', abPayload);
+                            }
+                        });
+
+                        window.__srvAlphaTabProbe.activeBeatsAttached = true;
+                        console.error('[SRV-PROBE-ACTIVE-BEATS-ATTACHED]', {
+                            attached: true,
+                            hasActiveBeatsChanged: !!this.api?.activeBeatsChanged,
+                        });
+                    } catch (error) {
+                        window.__srvAlphaTabProbe.activeBeatsAttachError = String(error);
+                        console.error('[SRV-PROBE-ACTIVE-BEATS-ATTACH-ERROR]', error);
+                    }
+                } else {
+                    console.error('[SRV-PROBE-ACTIVE-BEATS-MISSING]', {
+                        hasApi: !!this.api,
+                        apiKeys: this.api ? Object.keys(this.api).slice(0, 80) : [],
+                    });
+                }
+
+                setTimeout(() => {
+                    console.error('[SRV-PROBE-HEARTBEAT]', {
+                        attached: window.__srvAlphaTabProbe?.attached,
+                        eventCount: window.__srvAlphaTabProbe?.eventCount,
+                        lastEvent: window.__srvAlphaTabProbe?.lastEvent,
+                    });
+                }, 5000);
+
                 // iOS 16.4+: Enable audio playback even when silent switch is ON
                 if ("audioSession" in navigator) {
                     try {
