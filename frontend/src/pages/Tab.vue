@@ -1022,22 +1022,26 @@ export default defineComponent({
                     }
                 }
 
-                // DEBUG
-                this.api.customCursorHandler = {
-                    onAttach() {},
-                    onDetach() {},
-                    placeBeatCursor(beatCursor, beatBounds) {
-                        const barBounds = beatBounds.barBounds.masterBarBounds.visualBounds;
-                        beatCursor.setBounds(beatBounds.onNotesX, barBounds.y, 1, barBounds.h);
-                    },
-                    placeBarCursor(barCursor, beatBounds) {
-                        const barBounds = beatBounds.barBounds.masterBarBounds.visualBounds;
-                        barCursor.setBounds(barBounds.x, barBounds.y, barBounds.w, barBounds.h);
-                    },
-                    transitionBeatCursor(beatCursor, beatBounds) {
-                        this.placeBeatCursor(beatCursor, beatBounds);
-                    },
-                };
+                // DEBUG — set false to let alphaTab's native cursor handler run
+                const USE_CUSTOM_CURSOR_HANDLER_FOR_SRV_REPRO = false;
+
+                if (USE_CUSTOM_CURSOR_HANDLER_FOR_SRV_REPRO) {
+                    this.api.customCursorHandler = {
+                        onAttach() {},
+                        onDetach() {},
+                        placeBeatCursor(beatCursor, beatBounds) {
+                            const barBounds = beatBounds.barBounds.masterBarBounds.visualBounds;
+                            beatCursor.setBounds(beatBounds.onNotesX, barBounds.y, 1, barBounds.h);
+                        },
+                        placeBarCursor(barCursor, beatBounds) {
+                            const barBounds = beatBounds.barBounds.masterBarBounds.visualBounds;
+                            barCursor.setBounds(barBounds.x, barBounds.y, barBounds.w, barBounds.h);
+                        },
+                        transitionBeatCursor(beatCursor, beatBounds) {
+                            this.placeBeatCursor(beatCursor, beatBounds);
+                        },
+                    };
+                }
 
                 // Score Loaded
                 this.api.scoreLoaded.on(async (score) => {
